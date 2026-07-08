@@ -421,7 +421,11 @@ PAGE = r"""<!doctype html>
       <input id="extsec" type="number" value="10" min="1" step="0.5">
       <button id="bext" title="set OUT = IN + this many seconds">OUT = IN + s (E)</button>
     </span>
-    <span class="k">FPS</span>
+    <span class="k" style="margin-left:10px">WRITE</span>
+    <label class="k" title="include the IN/OUT window when saving/applying"><input type="checkbox" id="wtrim" checked> trims</label>
+    <label class="k" title="include the FPS field when saving/applying"><input type="checkbox" id="wfps" checked> fps</label>
+    <label class="k" title="include the RES field when saving/applying"><input type="checkbox" id="wres" checked> res</label>
+    <span class="k" style="margin-left:10px">FPS</span>
     <input id="pfps" type="number" min="1" step="1" style="width:56px"
            class="boxy" title="proxy_fps for this row — Seedance accepts 24-60; blank = no retime">
     <span class="k">RES</span>
@@ -449,7 +453,8 @@ PAGE = r"""<!doctype html>
     <button id="bsave" class="primary">Save trims (S)</button>
     <button id="bprev">Preview window (P)</button>
     <button id="bclear">Clear marks</button>
-    <button id="bapplysel">Apply trims to selected</button>
+    <button id="bapplysel">Apply to selected</button>
+    <button id="bapplyvis" title="apply the armed recipe fields to the rows currently shown by the filter box — independent of checkbox selection">Apply to visible</button>
     <button id="bprocsel">Process selected</button>
     <button id="bprocall">Process ALL rows</button>
     <button id="bsnap" title="save a timestamped read-only copy of the CSV (trims/recipes/proxy pointers) into <csv>_snapshots\">Snapshot CSV</button>
@@ -457,10 +462,12 @@ PAGE = r"""<!doctype html>
   <div id="status"></div>
   <div id="help">I / O = mark in/out at playhead · ← → = step frame ·
     shift+← → = 1s · space = play/pause · R = round marks to whole seconds ·
-    E = OUT = IN + x · FPS/RES edit the loaded row's recipe (saved with S,
-    pasted by Apply) · click a row to load it, tick its checkbox to include it
-    in "selected" (same-take variations: mark one, tick the siblings, Apply
-    trims to selected, Process selected)</div>
+    E = OUT = IN + x · WRITE boxes arm which fields Save/Apply touch (e.g.
+    untick trims to change res without disturbing saved windows) ·
+    Apply to selected = ticked rows; Apply to visible = rows shown by the
+    filter (selection untouched — trim a sub-group while keeping your
+    processing set ticked) · Process selected/ALL encodes what's saved in
+    the CSV</div>
 </div>
 <script>
 "use strict";
@@ -534,9 +541,14 @@ async function refresh() {
 
 function paintSelCount() {
   $("bapplysel").textContent = picked.size
-    ? `Apply trims to selected (${picked.size})` : "Apply trims to selected";
+    ? `Apply to selected (${picked.size})` : "Apply to selected";
   $("bprocsel").textContent = picked.size
     ? `Process selected (${picked.size})` : "Process selected";
+  const nvis = $("filt").value.trim()
+    ? visibleRows().filter(r => r.playable).length : 0;
+  $("bapplyvis").textContent = nvis
+    ? `Apply to visible (${nvis})` : "Apply to visible";
+  $("bapplyvis").disabled = !nvis;
 }
 
 function setResUI(value) {
@@ -638,18 +650,38 @@ function preview() {
   previewing = true; v.currentTime = tin; v.play();
 }
 function recipeBody() {
-  return { trim_in_s: tin == null ? "" : tin,
-           trim_out_s: tout == null ? "" : tout,
-           proxy_fps: $("pfps").value.trim(),
-           proxy_res: resValue() };
+  // only ARMED fields are sent — absent keys leave the CSV cells untouched
+  const body = {};
+  if ($("wtrim").checked) {
+    body.trim_in_s = tin == null ? "" : tin;
+    body.trim_out_s = tout == null ? "" : tout;
+  }
+  if ($("wfps").checked) body.proxy_fps = $("pfps").value.trim();
+  if ($("wres").checked) body.proxy_res = resValue();
+  return body;
 }
 function recipeText() {
-  return "in=" + fmt(tin) + " out=" + fmt(tout) +
-         " fps=" + ($("pfps").value.trim() || "–") +
-         " res=" + (resValue() || "–");
+  const parts = [];
+  if ($("wtrim").checked) parts.push("in=" + fmt(tin) + " out=" + fmt(tout));
+  if ($("wfps").checked) parts.push("fps=" + ($("pfps").value.trim() || "–"));
+  if ($("wres").checked) parts.push("res=" + (resValue() || "–"));
+  return parts.join(" ");
+}
+function armedOk(bulk) {
+  if (!$("wtrim").checked && !$("wfps").checked && !$("wres").checked) {
+    say("nothing armed — tick at least one WRITE box (trims/fps/res)", true);
+    return false;
+  }
+  // bulk guard: don't mass-clear trims by applying null marks to many rows
+  if (bulk && $("wtrim").checked && (tin == null || tout == null)) {
+    say("mark IN and OUT first (or untick WRITE:trims to apply fps/res only)", true);
+    return false;
+  }
+  return true;
 }
 async function save() {
   if (!sel) return;
+  if (!armedOk(false)) return;
   const body = Object.assign({ job_id: sel.job_id }, recipeBody());
   const r = await fetch("/api/save", { method: "POST",
     headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
@@ -657,17 +689,26 @@ async function save() {
   say("saved " + sel.job_id + "  " + recipeText());
   await refresh();
 }
-async function applySelected() {
-  if (!picked.size) return say("tick at least one row first", true);
-  if (tin == null || tout == null) return say("mark IN and OUT first", true);
+async function applyTo(jobIds, label) {
+  if (!jobIds.length) return say("no target rows for " + label, true);
+  if (!armedOk(true)) return;
   const r = await fetch("/api/save_bulk", { method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify(Object.assign({ job_ids: [...picked] }, recipeBody())) });
+    body: JSON.stringify(Object.assign({ job_ids: jobIds }, recipeBody())) });
   if (!r.ok) return say("apply failed: " + await r.text(), true);
   const d = await r.json();
-  say("applied " + recipeText() + " to " +
-      d.updated.length + " row(s): " + d.updated.join(", "));
+  say("applied " + recipeText() + " to " + d.updated.length +
+      " " + label + " row(s): " + d.updated.join(", "));
   await refresh();
+}
+function applySelected() {
+  if (!picked.size) return say("tick at least one row first", true);
+  applyTo([...picked], "selected");
+}
+function applyVisible() {
+  if (!$("filt").value.trim())
+    return say("type a filter first — Apply to visible without a filter would hit every row", true);
+  applyTo(visibleRows().filter(r => r.playable).map(r => r.job_id), "visible");
 }
 async function process(ids) {
   const body = ids ? { job_ids: ids } : {};
@@ -719,6 +760,7 @@ $("pres").onchange = () => {
   if ($("pres").value === "__custom") $("presc").focus();
 };
 $("bapplysel").onclick = applySelected;
+$("bapplyvis").onclick = applyVisible;
 $("bprocsel").onclick = () =>
   picked.size ? process([...picked]) : say("tick at least one row first", true);
 $("bprocall").onclick = () => process(null);
