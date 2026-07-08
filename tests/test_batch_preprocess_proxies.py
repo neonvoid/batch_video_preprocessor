@@ -1,11 +1,12 @@
 """Offline tests for batch_preprocess_proxies.py — the proxy preprocess engine.
 
-Uses tiny synthetic clips generated with ffmpeg testsrc (never shoot data).
+Uses tiny synthetic clips generated with ffmpeg testsrc (spec §9: never shoot data).
 No API path exists in the module, so these tests cannot spend money.
 
 Run: python tests/test_batch_preprocess_proxies.py
 """
 import csv
+import json
 import os
 import shutil
 import subprocess
@@ -129,6 +130,12 @@ check("proxy_file cell", table[1][9] == rep[0]["proxy_file"], str(table[1]))
 check("bak written", os.path.isfile(csv1 + ".bak"))
 check("report written",
       os.path.isfile(os.path.splitext(csv1)[0] + "_preprocess_report.txt"))
+with open(os.path.splitext(csv1)[0] + "_preprocess_report.json",
+          encoding="utf-8") as f:
+    jrep = json.load(f)
+check("json report shape", jrep["version"] == eng.__version__
+      and jrep["totals"].get("ok") == 1
+      and jrep["rows"][0]["job_id"] == "1.1k-1_T2", str(jrep)[:200])
 
 # 3. idempotent re-run: validates existing proxy, no re-encode
 mtime = os.path.getmtime(rep[0]["proxy_file"])
@@ -144,6 +151,32 @@ rep3 = eng.process_csv(csv1)
 check("collision status", rep3[0]["status"] == "name-collision", str(rep3[0]))
 with open(rep[0]["proxy_file"], "rb") as f:
     check("collision not overwritten", f.read() == b"not a video")
+
+# 4b. orphan lifecycle: a re-trim supersedes the old proxy -> listed, quarantined
+pdir = os.path.dirname(rep[0]["proxy_file"]) if rep[0]["proxy_file"] else \
+    os.path.join(os.path.dirname(csv1), "proxies")
+with open(os.path.join(pdir, "unrelated_file.mp4"), "wb") as f:
+    f.write(b"not ours")  # no known job_id prefix — must never be touched
+with open(csv1, encoding="utf-8", newline="") as f:
+    table = list(csv.reader(f))
+table[1][4] = "2.5"  # change trim_out: new recipe -> new filename
+with open(csv1, "w", encoding="utf-8", newline="") as f:
+    csv.writer(f).writerows(table)
+rep4 = eng.process_csv(csv1)
+check("retrim ok", rep4[0]["status"] == "ok", str(rep4[0]))
+orphans = eng.find_orphans(csv1)
+check("orphan found", len(orphans) == 1
+      and orphans[0]["path"].endswith("in1.0_out3.0_12fps_120p.mp4"),
+      str(orphans))
+check("orphan prefix safety",
+      not any("unrelated" in o["path"] for o in orphans), str(orphans))
+moved = eng.quarantine_orphans(orphans)
+check("orphan quarantined", len(moved) == 1
+      and os.sep + "_orphans" + os.sep in moved[0] and os.path.isfile(moved[0]),
+      str(moved))
+check("orphans now clean", eng.find_orphans(csv1) == [], str(eng.find_orphans(csv1)))
+check("unrelated untouched",
+      os.path.isfile(os.path.join(pdir, "unrelated_file.mp4")))
 
 # --------------------------------------------------------------------------- #
 # 5. error rows: missing source, trim range, bad values, guards

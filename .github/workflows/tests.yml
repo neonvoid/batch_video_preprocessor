@@ -1,0 +1,16 @@
+name: tests
+on: [push, pull_request]
+jobs:
+  offline-suites:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Engine suite
+        run: python tests/test_batch_preprocess_proxies.py
+      - name: csv-init suite
+        run: python tests/test_batch_csv_init.py

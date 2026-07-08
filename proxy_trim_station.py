@@ -145,6 +145,85 @@ class Station:
             eng.write_csv_atomic(self.csv_path, header, rows)
         return updated
 
+    def duplicate_rows(self, job_ids):
+        """'New beat' duplication: copy each row with a fresh job_id suffix
+        (_b2, _b3, ...), cleared trims and proxy_file. Appends at the END —
+        existing rows never move. Returns the new job_ids."""
+        header, rows, colmap = self.read()
+        self._ensure_cols(header, rows, colmap,
+                          [eng.COL_TRIM_IN, eng.COL_TRIM_OUT, eng.COL_PROXY])
+        existing = {self._cell(r, colmap, eng.COL_JOB_ID) for r in rows}
+        by_id = {self._cell(r, colmap, eng.COL_JOB_ID): r for r in rows}
+        created = []
+        for job in job_ids:
+            row = by_id.get(job)
+            if row is None:
+                continue
+            n = 2
+            while f"{job}_b{n}" in existing:
+                n += 1
+            new_id = f"{job}_b{n}"
+            new_row = list(row) + [""] * (len(header) - len(row))
+            new_row[colmap[eng.COL_JOB_ID]] = new_id
+            for col in (eng.COL_TRIM_IN, eng.COL_TRIM_OUT, eng.COL_PROXY):
+                new_row[colmap[col]] = ""
+            rows.append(new_row)
+            existing.add(new_id)
+            created.append(new_id)
+        if created:
+            eng.write_csv_atomic(self.csv_path, header, rows)
+        return created
+
+    def add_row(self, plate_path):
+        """Add one video by absolute path. job_id = sanitized filename stem,
+        uniquified. Recipe cells left blank — set them in the UI."""
+        plate_path = os.path.abspath(plate_path.strip().strip('"'))
+        if "studiorecords" in plate_path.lower():
+            raise ValueError("guarded path (StudioRecords)")
+        if not os.path.isfile(plate_path):
+            raise ValueError(f"file not found: {plate_path}")
+        if os.path.splitext(plate_path)[1].lower() not in VIDEO_EXTS | eng.IMAGE_EXTS:
+            raise ValueError("not a known video/image extension")
+        header, rows, colmap = self.read()
+        stem = re.sub(r'[\\/:*?"<>|\s]+', "_",
+                      os.path.splitext(os.path.basename(plate_path))[0]).strip("_")
+        existing = {self._cell(r, colmap, eng.COL_JOB_ID) for r in rows}
+        plates = {os.path.normcase(os.path.abspath(self._cell(r, colmap, eng.COL_PLATE)))
+                  for r in rows if self._cell(r, colmap, eng.COL_PLATE)}
+        if os.path.normcase(plate_path) in plates:
+            raise ValueError("that file is already a row in this CSV")
+        job_id, n = stem, 2
+        while job_id in existing:
+            job_id, n = f"{stem}_{n}", n + 1
+        new_row = [""] * len(header)
+        new_row[colmap[eng.COL_JOB_ID]] = job_id
+        new_row[colmap[eng.COL_PLATE]] = plate_path
+        rows.append(new_row)
+        eng.write_csv_atomic(self.csv_path, header, rows)
+        return job_id
+
+    def remove_rows(self, job_ids):
+        """Drop rows from the CSV (a snapshot is taken by the handler first).
+        Proxies already on disk are untouched — the orphan tool finds them."""
+        wanted = set(job_ids)
+        header, rows, colmap = self.read()
+        kept = [r for r in rows
+                if self._cell(r, colmap, eng.COL_JOB_ID) not in wanted]
+        removed = len(rows) - len(kept)
+        if removed:
+            eng.write_csv_atomic(self.csv_path, header, kept)
+        return removed
+
+    def snapshot(self):
+        stem = os.path.splitext(os.path.basename(self.csv_path))[0]
+        snap_dir = os.path.join(os.path.dirname(self.csv_path),
+                                f"{stem}_snapshots")
+        os.makedirs(snap_dir, exist_ok=True)
+        dest = os.path.join(
+            snap_dir, f"{stem}_{time.strftime('%Y-%m-%d_%H%M%S')}.csv")
+        shutil.copy2(self.csv_path, dest)
+        return dest
+
     # ---- processing ------------------------------------------------------- #
 
     def start_processing(self, job_ids, proxy_dir=None):
@@ -196,7 +275,7 @@ def make_app(station):
             running = station.running
         return web.json_response({
             "csv": station.csv_path, "proxy_dir": station.proxy_dir,
-            "running": running, "rows": items})
+            "version": eng.__version__, "running": running, "rows": items})
 
     @routes.get("/media/{job_id}")
     async def media(req):
@@ -305,15 +384,67 @@ def make_app(station):
         """Timestamped checkpoint of the CSV into <stem>_snapshots\\ — a frozen
         record of the trim/recipe state that later edits can't touch. Reload
         one by launching the station (or the engine) with --csv <snapshot>."""
-        stem = os.path.splitext(os.path.basename(station.csv_path))[0]
-        snap_dir = os.path.join(os.path.dirname(station.csv_path),
-                                f"{stem}_snapshots")
-        os.makedirs(snap_dir, exist_ok=True)
-        dest = os.path.join(
-            snap_dir, f"{stem}_{time.strftime('%Y-%m-%d_%H%M%S')}.csv")
-        await asyncio.get_event_loop().run_in_executor(
-            None, shutil.copy2, station.csv_path, dest)
+        dest = await asyncio.get_event_loop().run_in_executor(
+            None, station.snapshot)
         return web.json_response({"ok": True, "path": dest})
+
+    @routes.post("/api/preflight")
+    async def preflight(req):
+        """Engine dry-run: validate everything (sources, windows, recipes,
+        collisions, Seedance compliance), encode nothing, touch nothing."""
+        body = await req.json() if req.can_read_body else {}
+        job_ids = body.get("job_ids") or None
+        proxy_dir = (body.get("proxy_dir") or "").strip() or station.proxy_dir
+        try:
+            report = await asyncio.get_event_loop().run_in_executor(
+                None, lambda: eng.process_csv(station.csv_path,
+                                              proxy_dir=proxy_dir,
+                                              only_ids=job_ids, dry_run=True))
+        except RuntimeError as e:
+            raise web.HTTPBadRequest(text=str(e))
+        return web.json_response({"ok": True, "rows": report})
+
+    @routes.post("/api/duplicate")
+    async def duplicate(req):
+        _reject_if_running()
+        body = await req.json()
+        job_ids = body.get("job_ids") or []
+        if not job_ids:
+            raise web.HTTPBadRequest(text="job_ids is required")
+        created = await asyncio.get_event_loop().run_in_executor(
+            None, station.duplicate_rows, job_ids)
+        if not created:
+            raise web.HTTPNotFound(text="no matching job_ids")
+        return web.json_response({"ok": True, "created": created})
+
+    @routes.post("/api/add_row")
+    async def add_row(req):
+        _reject_if_running()
+        body = await req.json()
+        path = (body.get("plate_file") or "").strip()
+        if not path:
+            raise web.HTTPBadRequest(text="plate_file is required")
+        try:
+            job_id = await asyncio.get_event_loop().run_in_executor(
+                None, station.add_row, path)
+        except ValueError as e:
+            raise web.HTTPBadRequest(text=str(e))
+        return web.json_response({"ok": True, "job_id": job_id})
+
+    @routes.post("/api/remove_rows")
+    async def remove_rows(req):
+        _reject_if_running()
+        body = await req.json()
+        job_ids = body.get("job_ids") or []
+        if not job_ids:
+            raise web.HTTPBadRequest(text="job_ids is required")
+        # auto-snapshot first: row removal is the one destructive CSV op
+        snap = await asyncio.get_event_loop().run_in_executor(
+            None, station.snapshot)
+        removed = await asyncio.get_event_loop().run_in_executor(
+            None, station.remove_rows, job_ids)
+        return web.json_response({"ok": True, "removed": removed,
+                                  "snapshot": snap})
 
     @routes.get("/api/progress")
     async def progress(_req):
@@ -398,8 +529,15 @@ PAGE = r"""<!doctype html>
   <p id="csvpath"></p>
   <p id="stats"></p>
   <input id="filt" class="boxy" spellcheck="false" placeholder="filter rows… (e.g. 1.1b)"
-         style="width:calc(100% - 24px);margin:0 12px 8px;text-align:left"
+         style="width:calc(100% - 24px);margin:0 12px 4px;text-align:left"
          title="show only rows whose job_id or filename contains this (case-insensitive); the select-all checkbox then applies to visible rows only">
+  <div style="display:flex;gap:6px;margin:0 12px 8px">
+    <input id="addpath" class="boxy" spellcheck="false" style="flex:1;text-align:left"
+           placeholder='add video by path (Explorer: Shift+right-click → "Copy as path")'
+           title="absolute path of a video/image to add as a new CSV row; job_id derives from the filename">
+    <button id="badd" title="append a new row for this file">+ Add</button>
+    <button id="bremove" title="remove the ticked rows from the CSV (auto-snapshot first; proxies on disk stay put — the orphan tool finds them)">− Remove</button>
+  </div>
   <table><thead><tr>
     <th><input type="checkbox" id="selall" title="select all"></th>
     <th>job_id</th><th>take</th><th>in</th><th>out</th><th>fps</th><th>res</th>
@@ -455,6 +593,8 @@ PAGE = r"""<!doctype html>
     <button id="bclear">Clear marks</button>
     <button id="bapplysel">Apply to selected</button>
     <button id="bapplyvis" title="apply the armed recipe fields to the rows currently shown by the filter box — independent of checkbox selection">Apply to visible</button>
+    <button id="bdup" title="copy the ticked rows as fresh rows (_b2 suffix, cleared marks) — for a second action beat in the same take">Dup as new beat</button>
+    <button id="bpre" title="validate everything (sources, windows, recipes, collisions, Seedance compliance) WITHOUT encoding — results land in the run column">Preflight</button>
     <button id="bprocsel">Process selected</button>
     <button id="bprocall">Process ALL rows</button>
     <button id="bsnap" title="save a timestamped read-only copy of the CSV (trims/recipes/proxy pointers) into <csv>_snapshots\">Snapshot CSV</button>
@@ -480,9 +620,10 @@ const FRAME = 1/59.94;
 
 const fmt = t => t == null ? "–" : t.toFixed(2);
 
+let toolVersion = "";
 async function refresh() {
   const d = await (await fetch("/api/worklist")).json();
-  rows = d.rows; running = d.running;
+  rows = d.rows; running = d.running; toolVersion = d.version || "";
   $("csvpath").textContent = d.csv;
   const od = $("outdir");
   if (!od.value && document.activeElement !== od) {
@@ -495,6 +636,9 @@ async function refresh() {
   dw.textContent = routed
     ? "⚠ " + routed + " row(s) carry their own proxy_dir — this field is ignored for them"
     : "";
+  renderRows();
+}
+function renderRows() {
   const tb = $("rows"); tb.innerHTML = "";
   const needle = $("filt").value.trim().toLowerCase();
   for (const r of rows) {
@@ -504,7 +648,8 @@ async function refresh() {
     tr.className = "row" + (r.playable ? "" : " dead") +
                    (sel && sel.job_id === r.job_id ? " sel" : "");
     const st = r.run.status || "";
-    const cls = st === "ok" ? "st-ok" : st === "queued" || st === "" ? "st-run" :
+    const cls = st === "ok" ? "st-ok" :
+                st === "queued" || st === "would-encode" || st === "" ? "st-run" :
                 st === "skipped" ? "" : "st-err";
     const tdc = document.createElement("td");
     const cb = document.createElement("input");
@@ -535,7 +680,8 @@ async function refresh() {
     "<b>" + proxied + "</b>/" + rows.length + " proxied · " +
     marked + " marked" +
     (shown !== rows.length ? " · showing " + shown : "") +
-    (running ? " · <b>processing…</b>" : "");
+    (running ? " · <b>processing…</b>" : "") +
+    (toolVersion ? " · v" + toolVersion : "");
   if (running && !pollTimer) startPoll();
 }
 
@@ -710,6 +856,62 @@ function applyVisible() {
     return say("type a filter first — Apply to visible without a filter would hit every row", true);
   applyTo(visibleRows().filter(r => r.playable).map(r => r.job_id), "visible");
 }
+async function jpost(path, obj) {
+  const r = await fetch(path, { method: "POST",
+    headers: {"Content-Type": "application/json"}, body: JSON.stringify(obj) });
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+async function preflight() {
+  const body = picked.size ? { job_ids: [...picked] } : {};
+  const od = $("outdir").value.trim();
+  if (od) body.proxy_dir = od;
+  say("preflighting" + (picked.size ? " " + picked.size + " selected" : " ALL") +
+      " (no encoding)…");
+  let d;
+  try { d = await jpost("/api/preflight", body); }
+  catch (e) { return say("preflight failed: " + e.message, true); }
+  const counts = {};
+  for (const e of d.rows) {
+    counts[e.status] = (counts[e.status] || 0) + 1;
+    const row = rows.find(x => x.job_id === e.job_id);
+    if (row) row.run = { status: e.status, detail: e.detail };
+  }
+  renderRows();
+  const bad = d.rows.filter(e => !["ok", "would-encode", "skipped"].includes(e.status));
+  say("preflight: " + Object.entries(counts).map(([k, v]) => v + " " + k).join(", ") +
+      (bad.length ? " — fix the red rows before processing" : " — all clear"),
+      bad.length > 0);
+}
+async function dupBeat() {
+  if (!picked.size) return say("tick the rows to duplicate first", true);
+  let d;
+  try { d = await jpost("/api/duplicate", { job_ids: [...picked] }); }
+  catch (e) { return say("duplicate failed: " + e.message, true); }
+  say("new beat rows: " + d.created.join(", ") + " — mark their windows and save");
+  await refresh();
+}
+async function addRow() {
+  const path = $("addpath").value.trim();
+  if (!path) return say("paste a file path first", true);
+  let d;
+  try { d = await jpost("/api/add_row", { plate_file: path }); }
+  catch (e) { return say("add failed: " + e.message, true); }
+  $("addpath").value = "";
+  say("added row " + d.job_id + " — set its recipe and mark trims");
+  await refresh();
+}
+async function removeRows() {
+  if (!picked.size) return say("tick the rows to remove first", true);
+  if (!confirm("Remove " + picked.size + " row(s) from the CSV?\n" +
+               "A snapshot is taken first; proxies on disk are untouched.")) return;
+  let d;
+  try { d = await jpost("/api/remove_rows", { job_ids: [...picked] }); }
+  catch (e) { return say("remove failed: " + e.message, true); }
+  picked.clear();
+  say("removed " + d.removed + " row(s) — snapshot: " + d.snapshot);
+  await refresh();
+}
 async function process(ids) {
   const body = ids ? { job_ids: ids } : {};
   const od = $("outdir").value.trim();
@@ -761,6 +963,11 @@ $("pres").onchange = () => {
 };
 $("bapplysel").onclick = applySelected;
 $("bapplyvis").onclick = applyVisible;
+$("bpre").onclick = preflight;
+$("bdup").onclick = dupBeat;
+$("badd").onclick = addRow;
+$("bremove").onclick = removeRows;
+$("addpath").addEventListener("keydown", e => { if (e.key === "Enter") addRow(); });
 $("bprocsel").onclick = () =>
   picked.size ? process([...picked]) : say("tick at least one row first", true);
 $("bprocall").onclick = () => process(null);

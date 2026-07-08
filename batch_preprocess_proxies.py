@@ -56,6 +56,9 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+
+__version__ = "0.3.0"   # stamped into reports/UI — drift visibility across copies
 
 FFMPEG = os.environ.get("ZEROGEN_FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("ZEROGEN_FFPROBE", "ffprobe")
@@ -699,18 +702,86 @@ def process_csv(csv_path, proxy_dir=None, only_ids=None, dry_run=False,
 
 
 def _write_report(csv_path, report):
-    path = os.path.splitext(csv_path)[0] + "_preprocess_report.txt"
-    lines = [f"proxy preprocess report — {os.path.basename(csv_path)}", ""]
-    for e in report:
-        dur = f"{e['duration_s']:.2f}s" if e["duration_s"] is not None else "-"
-        lines.append(f"{e['job_id']:<28} {e['status']:<18} {dur:<9} {e['detail']}")
+    """Human .txt + machine .json, side by side next to the CSV."""
+    stem = os.path.splitext(csv_path)[0]
     counts = {}
     for e in report:
         counts[e["status"]] = counts.get(e["status"], 0) + 1
+
+    lines = [f"proxy preprocess report — {os.path.basename(csv_path)} "
+             f"(tool v{__version__})", ""]
+    for e in report:
+        dur = f"{e['duration_s']:.2f}s" if e["duration_s"] is not None else "-"
+        lines.append(f"{e['job_id']:<28} {e['status']:<18} {dur:<9} {e['detail']}")
     lines += ["", "totals: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))]
+    path = stem + "_preprocess_report.txt"
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+
+    with open(stem + "_preprocess_report.json", "w", encoding="utf-8") as f:
+        json.dump({"tool": "batch_video_preprocessor", "version": __version__,
+                   "csv": os.path.abspath(csv_path),
+                   "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                   "totals": counts, "rows": report}, f, indent=2)
     return path
+
+
+def find_orphans(csv_path, proxy_dir=None):
+    """Superseded-recipe proxies: files in the output dirs whose name starts
+    with a known job_id but which no row's current proxy_file points at.
+    The CSV is the authority; files not owned by a known job_id are never
+    touched. Returns [{path, job_id, size}], no side effects."""
+    csv_path = os.path.abspath(csv_path)
+    header, rows, colmap = load_csv(csv_path)
+    current, job_ids, dirs = set(), [], set()
+    dirs.add(os.path.abspath(proxy_dir or
+                             os.path.join(os.path.dirname(csv_path), "proxies")))
+    for row in rows:
+        job = _cell(row, colmap, COL_JOB_ID)
+        if job:
+            job_ids.append(job)
+        pf = _cell(row, colmap, COL_PROXY)
+        if pf:
+            current.add(os.path.normcase(os.path.abspath(pf)))
+            dirs.add(os.path.dirname(os.path.abspath(pf)))
+        rd = _cell(row, colmap, COL_PROXY_DIR)
+        if rd:
+            dirs.add(os.path.abspath(rd))
+    job_ids.sort(key=len, reverse=True)   # longest prefix wins (a vs a_b2)
+    orphans = []
+    for d in sorted(dirs):
+        if not os.path.isdir(d):
+            continue
+        for name in sorted(os.listdir(d)):
+            path = os.path.join(d, name)
+            if not os.path.isfile(path):
+                continue
+            owner = next((j for j in job_ids if name.startswith(j + "_")), None)
+            if owner is None:
+                continue
+            if os.path.normcase(os.path.abspath(path)) in current:
+                continue
+            orphans.append({"path": path, "job_id": owner,
+                            "size": os.path.getsize(path)})
+    return orphans
+
+
+def quarantine_orphans(orphans):
+    """Move orphans into an `_orphans\\` subfolder beside each file (same
+    volume, so os.replace is atomic). Never deletes. Returns new paths."""
+    moved = []
+    for o in orphans:
+        dest_dir = os.path.join(os.path.dirname(o["path"]), "_orphans")
+        os.makedirs(dest_dir, exist_ok=True)
+        dest = os.path.join(dest_dir, os.path.basename(o["path"]))
+        stem, ext = os.path.splitext(dest)
+        n = 2
+        while os.path.exists(dest):
+            dest = f"{stem}~{n}{ext}"
+            n += 1
+        os.replace(o["path"], dest)
+        moved.append(dest)
+    return moved
 
 
 def print_report(report):
@@ -733,7 +804,24 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true",
                     help="plan + validate only, encode nothing, touch nothing")
     ap.add_argument("--crf", type=int, default=DEFAULT_CRF)
+    ap.add_argument("--orphans", action="store_true",
+                    help="list superseded-recipe proxies (CSV is the authority) "
+                         "instead of processing")
+    ap.add_argument("--quarantine", action="store_true",
+                    help="with --orphans: move them to _orphans\\ subfolders "
+                         "(never deletes)")
     args = ap.parse_args(argv)
+
+    if args.orphans:
+        orphans = find_orphans(args.csv, proxy_dir=args.proxy_dir)
+        for o in orphans:
+            print(f"  orphan  {o['size'] / 1e6:8.1f} MB  {o['path']}")
+        total = sum(o["size"] for o in orphans)
+        print(f"\n{len(orphans)} orphan(s), {total / 1e6:.1f} MB total.")
+        if args.quarantine and orphans:
+            for dest in quarantine_orphans(orphans):
+                print(f"  moved -> {dest}")
+        return 0
 
     only = args.rows.split(",") if args.rows else None
     report = process_csv(args.csv, proxy_dir=args.proxy_dir, only_ids=only,
