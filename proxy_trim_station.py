@@ -41,11 +41,15 @@ NOTE_COLS = ("notes", "status", "label")
 
 
 class Station:
-    def __init__(self, csv_path, proxy_dir, crf):
+    def __init__(self, csv_path, proxy_dir, crf, group_pattern=None):
         self.csv_path = os.path.abspath(csv_path)
         self.proxy_dir = os.path.abspath(
             proxy_dir or os.path.join(os.path.dirname(csv_path), "proxies"))
         self.crf = crf
+        # take-group key: capture group 1 of this regex on job_id (e.g.
+        # "^(.+?_T\d+)" groups the 4 channel rows of one take)
+        self.group_rx = re.compile(group_pattern, re.IGNORECASE) \
+            if group_pattern else None
         self.lock = threading.Lock()      # guards progress + running flag
         self.running = False
         self.progress = {}                # job_id -> {status, detail}
@@ -78,6 +82,8 @@ class Station:
                 "notes": " | ".join(
                     v for v in (self._cell(row, colmap, c) for c in NOTE_COLS) if v),
             }
+            m = self.group_rx.search(job) if (self.group_rx and job) else None
+            item["group"] = m.group(1) if m and m.groups() else ""
             with self.lock:
                 item["run"] = self.progress.get(job, {})
             out.append(item)
@@ -240,10 +246,16 @@ class Station:
             with self.lock:
                 self.progress[job_id] = {"status": status, "detail": detail}
 
+        def cb_pct(job_id, frac):
+            with self.lock:
+                self.progress[job_id] = {"status": "encoding",
+                                         "detail": f"{frac * 100:.0f}%"}
+
         def run():
             try:
                 eng.process_csv(self.csv_path, proxy_dir=out_dir,
-                                only_ids=job_ids, crf=self.crf, progress=cb)
+                                only_ids=job_ids, crf=self.crf, progress=cb,
+                                encode_progress=cb_pct)
             except Exception as e:  # surface run-level failures to the UI
                 with self.lock:
                     self.progress["__run__"] = {"status": "run-error",
@@ -540,6 +552,7 @@ PAGE = r"""<!doctype html>
   </div>
   <table><thead><tr>
     <th><input type="checkbox" id="selall" title="select all"></th>
+    <th title="take group (from --group-pattern): channel count, ⚠ = inconsistent recipes within the group; click to tick/untick the whole group">grp</th>
     <th>job_id</th><th>take</th><th>in</th><th>out</th><th>fps</th><th>res</th>
     <th>proxy</th><th>run</th>
   </tr></thead><tbody id="rows"></tbody></table>
@@ -638,9 +651,21 @@ async function refresh() {
     : "";
   renderRows();
 }
+function groupStats() {
+  // group -> {n, consistent} over ALL rows (not just visible)
+  const g = {};
+  for (const r of rows) {
+    if (!r.group) continue;
+    const recipe = [r.trim_in_s, r.trim_out_s, r.proxy_fps, r.proxy_res].join("|");
+    if (!g[r.group]) g[r.group] = { n: 0, recipes: new Set() };
+    g[r.group].n++; g[r.group].recipes.add(recipe);
+  }
+  return g;
+}
 function renderRows() {
   const tb = $("rows"); tb.innerHTML = "";
   const needle = $("filt").value.trim().toLowerCase();
+  const groups = groupStats();
   for (const r of rows) {
     if (needle && !r.job_id.toLowerCase().includes(needle) &&
         !r.plate_name.toLowerCase().includes(needle)) continue;
@@ -648,8 +673,9 @@ function renderRows() {
     tr.className = "row" + (r.playable ? "" : " dead") +
                    (sel && sel.job_id === r.job_id ? " sel" : "");
     const st = r.run.status || "";
+    const stTxt = st === "encoding" ? (r.run.detail || "…") : st;
     const cls = st === "ok" ? "st-ok" :
-                st === "queued" || st === "would-encode" || st === "" ? "st-run" :
+                ["queued", "would-encode", "encoding", ""].includes(st) ? "st-run" :
                 st === "skipped" ? "" : "st-err";
     const tdc = document.createElement("td");
     const cb = document.createElement("input");
@@ -661,9 +687,29 @@ function renderRows() {
       paintSelCount();
     };
     tdc.appendChild(cb); tr.appendChild(tdc);
+    const tdg = document.createElement("td");
+    if (r.group && groups[r.group]) {
+      const gi = groups[r.group];
+      const warn = gi.recipes.size > 1;
+      tdg.textContent = gi.n + (warn ? "⚠" : "");
+      tdg.className = warn ? "st-err" : "st-ok";
+      tdg.style.cursor = "pointer";
+      tdg.title = r.group + ": " + gi.n + " row(s)" +
+                  (warn ? " — recipes DIFFER within this group" : " — recipes match") +
+                  "; click to tick/untick the whole group";
+      tdg.onclick = e => {
+        e.stopPropagation();
+        const members = rows.filter(x => x.group === r.group && x.playable)
+                            .map(x => x.job_id);
+        const allOn = members.every(j => picked.has(j));
+        for (const j of members) allOn ? picked.delete(j) : picked.add(j);
+        renderRows();
+      };
+    }
+    tr.appendChild(tdg);
     for (const [txt, klass] of [[r.job_id,""],[r.plate_name,""],
         [r.trim_in_s,""],[r.trim_out_s,""],[r.proxy_fps,""],[r.proxy_res,""],
-        [r.proxy_file ? "✓" : "",""],[st, cls]]) {
+        [r.proxy_file ? "✓" : "",""],[stTxt, cls]]) {
       const td = document.createElement("td");
       td.textContent = txt; if (klass) td.className = klass;
       if (st && klass) td.title = r.run.detail || "";
@@ -1000,7 +1046,17 @@ def main(argv=None):
     ap.add_argument("--proxy-dir", default=None)
     ap.add_argument("--port", type=int, default=8177)
     ap.add_argument("--crf", type=int, default=eng.DEFAULT_CRF)
+    ap.add_argument("--group-pattern", default=None,
+                    help="regex on job_id; capture group 1 = take-group key "
+                         '(e.g. "^(.+?_T\\d+)" groups the channel rows of one '
+                         "take for the grp column / group-select)")
     args = ap.parse_args(argv)
+    if args.group_pattern:
+        try:
+            re.compile(args.group_pattern)
+        except re.error as e:
+            print(f"bad --group-pattern: {e}", file=sys.stderr)
+            return 1
 
     if not os.path.isfile(args.csv):
         print(f"CSV not found: {args.csv}", file=sys.stderr)
@@ -1010,7 +1066,8 @@ def main(argv=None):
         # browser aborts a Range request (i.e. every scrub). Selector loop
         # handles peer resets cleanly; we don't need proactor features here.
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-    station = Station(args.csv, args.proxy_dir, args.crf)
+    station = Station(args.csv, args.proxy_dir, args.crf,
+                      group_pattern=args.group_pattern)
     print(f"Trim station on http://127.0.0.1:{args.port}/")
     print(f"  csv:       {station.csv_path}")
     print(f"  proxy dir: {station.proxy_dir}")

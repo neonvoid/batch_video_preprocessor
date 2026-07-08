@@ -359,6 +359,21 @@ check("img wan /16", info["width"] % 16 == 0 and info["height"] % 16 == 0,
       f"{info['width']}x{info['height']}")
 
 # --------------------------------------------------------------------------- #
+# 7e. streaming encode progress callback
+# --------------------------------------------------------------------------- #
+fracs = []
+csv_pr = make_csv([["r_prog", "p", SRC, "1", "4", "12", "120p", "", ""]])
+rep = eng.process_csv(csv_pr,
+                      encode_progress=lambda j, f: fracs.append((j, f)))
+check("progress row ok", rep[0]["status"] == "ok", str(rep[0]))
+check("progress fired", len(fracs) >= 1
+      and all(j == "r_prog" for j, _ in fracs)
+      and 0.0 <= fracs[-1][1] <= 1.0 and fracs[-1][1] > 0.5,
+      str(fracs[-3:]))
+check("progress monotonic-ish",
+      all(b >= a - 0.01 for (_, a), (_, b) in zip(fracs, fracs[1:])), str(fracs))
+
+# --------------------------------------------------------------------------- #
 # 8. dry-run touches nothing; --rows filters; exit codes
 # --------------------------------------------------------------------------- #
 csv5 = make_csv([

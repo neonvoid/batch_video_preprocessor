@@ -56,6 +56,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 __version__ = "0.3.0"   # stamped into reports/UI — drift visibility across copies
@@ -563,11 +564,49 @@ def _validate_proxy(path, expected_dur, fps, width, height, is_image=False):
 # encoding
 # --------------------------------------------------------------------------- #
 
-def encode_row(plan, crf=DEFAULT_CRF):
+def _run_ffmpeg(cmd, expected_dur=None, progress=None, timeout_s=1800):
+    """Run ffmpeg. With `progress` + `expected_dur`, streams -progress updates
+    as a 0..1 fraction. Returns (ok, error_detail)."""
+    if progress and expected_dur:
+        cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+    except OSError as e:
+        return False, f"ffmpeg not runnable: {e}"
+    stderr_buf = []
+    drain = threading.Thread(target=lambda: stderr_buf.append(proc.stderr.read()),
+                             daemon=True)
+    drain.start()
+    deadline = time.monotonic() + timeout_s
+    try:
+        for line in proc.stdout:
+            if time.monotonic() > deadline:
+                proc.kill()
+                return False, "ffmpeg timed out"
+            if progress and expected_dur and line.startswith("out_time_us="):
+                try:
+                    frac = int(line.split("=", 1)[1]) / 1e6 / expected_dur
+                    progress(max(0.0, min(1.0, frac)))
+                except ValueError:
+                    pass
+        rc = proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return False, "ffmpeg timed out"
+    drain.join(timeout=5)
+    if rc != 0:
+        err = (stderr_buf[0] if stderr_buf else "").strip()[-400:]
+        return False, err or f"ffmpeg exit {rc}"
+    return True, ""
+
+
+def encode_row(plan, crf=DEFAULT_CRF, progress=None):
     """Run ffmpeg for a planned row. Returns (status, detail).
 
     Writes `<target>.part`, ffprobe-validates it, then renames — never a partial
-    file at the final name (spec §3, SMB safety).
+    file at the final name (spec §3, SMB safety). `progress` (optional) receives
+    a 0..1 fraction while the encode runs.
     """
     target = plan["target"]
     part = target + ".part"
@@ -599,16 +638,12 @@ def encode_row(plan, crf=DEFAULT_CRF):
         cmd += ["-c:v", "libx264", "-crf", str(crf), "-preset", "medium",
                 "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4", part]
 
-    try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-    except subprocess.TimeoutExpired:
+    ok_run, err = _run_ffmpeg(
+        cmd, expected_dur=None if plan.get("is_image") else plan["expected_dur"],
+        progress=progress)
+    if not ok_run:
         _cleanup(part)
-        return S_ENCODE_FAILED, "ffmpeg timed out"
-    except OSError as e:
-        return S_ENCODE_FAILED, f"ffmpeg not runnable: {e}"
-    if out.returncode != 0:
-        _cleanup(part)
-        return S_ENCODE_FAILED, (out.stderr or "").strip()[-400:]
+        return S_ENCODE_FAILED, err
 
     check_h = plan["height"] if plan.get("width") is not None \
         else plan.get("scale_height")
@@ -644,11 +679,13 @@ def _cleanup(path):
 # --------------------------------------------------------------------------- #
 
 def process_csv(csv_path, proxy_dir=None, only_ids=None, dry_run=False,
-                crf=DEFAULT_CRF, progress=None):
+                crf=DEFAULT_CRF, progress=None, encode_progress=None):
     """Full run: plan + encode every (selected) row, update CSV, return report.
 
     progress: optional callable(job_id, status, detail) fired per finished row —
     used by proxy_trim_station.py to stream per-row status.
+    encode_progress: optional callable(job_id, fraction 0..1) fired while a
+    row's ffmpeg encode runs (parsed from -progress output).
     Report is a list of dicts: {job_id, status, detail, proxy_file, duration_s}.
     """
     csv_path = os.path.abspath(csv_path)
@@ -679,7 +716,9 @@ def process_csv(csv_path, proxy_dir=None, only_ids=None, dry_run=False,
             if dry_run:
                 status, detail = S_WOULD_ENCODE, os.path.basename(plan["target"])
             else:
-                status, detail = encode_row(plan, crf=crf)
+                row_cb = ((lambda f, j=plan["job_id"]: encode_progress(j, f))
+                          if encode_progress else None)
+                status, detail = encode_row(plan, crf=crf, progress=row_cb)
             if notes:  # planning notes/warnings survive into the report
                 detail = "; ".join(x for x in (detail, notes) if x)
 
