@@ -1,6 +1,6 @@
-# Batch Video Preprocessor — 2026-07-07
+# Batch Video Preprocessor — 2026-07-08
 
-**Compiled:** 2026-07-07 · **Last updated:** 2026-07-07
+**Compiled:** 2026-07-07 · **Last updated:** 2026-07-08 · **Version:** 0.3.0
 
 CSV-driven batch trim/retime/resize for shoot footage: turn folders of takes
 into trimmed, retimed **reference proxies** for AI video generation (Seedance
@@ -55,29 +55,52 @@ python batch_csv_init.py --csv "Z:\...\0706\batch.csv" --folder "Z:\...\shot1\Or
 ### 2. Trim station (mark trims in the browser)
 
 ```powershell
-python proxy_trim_station.py --csv "Z:\...\0706\batch.csv"
+python proxy_trim_station.py --csv "Z:\...\0706\batch.csv" --group-pattern "^(.+?_T\d+)"
 ```
 
 Open **http://127.0.0.1:8177/** (`--port` to change). Localhost only; serves
-only files listed in the CSV.
+only files listed in the CSV. `--group-pattern` (optional) derives a take-group
+key from job_id (capture group 1) — it powers the `grp` column below.
+
+**Worklist (left pane):**
+
+| Control | Action |
+|---|---|
+| filter box | show only rows whose job_id/filename contains the text; select-all + Apply-to-visible then scope to visible rows (hidden picks kept) |
+| `+ Add` | append a row by pasted file path (Explorer: Shift+right-click → "Copy as path"); validated, job_id from filename |
+| `− Remove` | remove ticked rows (auto-snapshot first; proxies stay on disk for the orphan tool) |
+| `grp` column | take-group badge: channel count, click = tick/untick the whole group, red ⚠ = recipes differ within the group |
+| stats line | `N/total proxied · N marked · N groups · vX.Y.Z` — live processing flag while encoding |
+
+**Marking + recipe:**
 
 | Key / control | Action |
 |---|---|
-| filter box (top of worklist) | show only rows whose job_id/filename contains the text; select-all then applies to **visible** rows only (hidden picks are kept) |
 | click row | load take into player |
 | `I` / `O` | mark in / out at playhead |
 | `←` `→` (`Shift` = 1s) | step one frame |
-| `Space` | play / pause |
-| `P` | preview exactly the trimmed window |
+| `Space` | play / pause · `P` preview exactly the trimmed window |
 | `R` | round IN/OUT to whole seconds |
 | `E` | OUT = IN + x seconds (number field, clamps to clip end) |
-| FPS / RES fields | the loaded row's `proxy_fps` / `proxy_res` (720p · WxH · seedance), editable |
-| `S` | save the row's recipe (marks + fps + res) to the CSV |
-| checkboxes + **Apply trims to selected** | paste the current recipe (IN/OUT + fps + res) onto all ticked rows |
-| **Process selected** / **Process ALL rows** | encode via the engine, live status per row |
+| FPS / RES | the loaded row's recipe; RES is a format dropdown (seedance 720p ★ / 1080p / fit · wan 480p/720p · custom 720p/WxH) |
+| WRITE boxes | arm which fields Save/Apply write (untick `trims` to change res/fps without touching saved windows) |
+| `S` | save the armed recipe fields to the loaded row |
 
-Same-take variation sets (e.g. the four channel recordings of one take): mark
-one clip, tick the siblings (header checkbox = select all), Apply, Process.
+**Batch actions:**
+
+| Button | Action |
+|---|---|
+| **Apply to selected (N)** | paste the armed recipe onto ticked rows |
+| **Apply to visible (N)** | same, onto filter-scoped rows — selection untouched (trim a sub-group while keeping the processing set ticked) |
+| **Dup as new beat** | copy ticked rows as `_b2` rows with cleared marks — second action beat in the same take |
+| **Preflight** | engine dry-run on selected-or-all: validates sources/windows/recipes/collisions/compliance, encodes nothing; results paint into the run column |
+| **Process selected / ALL** | encode via the engine; run column shows a live % per encoding row |
+| **Snapshot CSV** | timestamped checkpoint into `<csv>_snapshots\` |
+
+Same-take channel sets: mark one clip, click the group badge (or tick
+siblings), Apply, Process. Recommended run discipline for a big batch:
+confirm version + group count in the stats line → Preflight ALL → fix red
+rows → Process ALL → the JSON report is the run record.
 
 ### 3. Headless engine (no UI)
 
@@ -85,9 +108,21 @@ one clip, tick the siblings (header checkbox = select all), Apply, Process.
 python batch_preprocess_proxies.py --csv "Z:\...\0706\batch.csv" --proxy-dir "Z:\...\0706\proxies" [--rows id1,id2] [--dry-run] [--crf 19]
 ```
 
-Exit code 0 = every processed row `ok`. A report file
-(`<csv>_preprocess_report.txt`) lands next to the CSV. Always safe to re-run:
-finished rows validate and skip; failed rows retry.
+Exit code 0 = every processed row `ok`. Reports land next to the CSV:
+`<csv>_preprocess_report.txt` (human) + `.json` (machine: tool version,
+totals, per-row status/detail). Always safe to re-run: finished rows validate
+and skip; failed rows retry.
+
+**Orphan lifecycle** — re-trims never overwrite, so superseded proxies
+accumulate by design:
+
+```powershell
+python batch_preprocess_proxies.py --csv "Z:\...\batch.csv" --orphans              # list, with sizes
+python batch_preprocess_proxies.py --csv "Z:\...\batch.csv" --orphans --quarantine # move to _orphans\
+```
+
+The CSV is the authority; only files prefixed by a known job_id are ever
+considered, and nothing is ever deleted.
 
 ## Resizing / fps / Seedance compliance
 
