@@ -51,10 +51,17 @@ class Station:
         self.group_rx = re.compile(group_pattern, re.IGNORECASE) \
             if group_pattern else None
         self.lock = threading.Lock()      # guards progress + running flag
+        self.csv_lock = threading.Lock()  # serializes CSV read-modify-writes
         self.running = False
         self.progress = {}                # job_id -> {status, detail}
 
     # ---- CSV helpers ------------------------------------------------------ #
+
+    def locked(self, fn, *a, **k):
+        """Serialize CSV read-modify-write operations — rapid-fire UI actions
+        (double-clicked Remove, Apply during a snapshot) must never interleave."""
+        with self.csv_lock:
+            return fn(*a, **k)
 
     def read(self):
         return eng.load_csv(self.csv_path)
@@ -353,7 +360,7 @@ def make_app(station):
         job_id = body.get("job_id") or ""
         values = _checked_recipe(body)
         found = await asyncio.get_event_loop().run_in_executor(
-            None, station.save_row, job_id, values)
+            None, station.locked, station.save_row, job_id, values)
         if not found:
             raise web.HTTPNotFound(text="unknown job_id")
         return web.json_response({"ok": True})
@@ -373,8 +380,8 @@ def make_app(station):
                 raise web.HTTPBadRequest(text=f"bad regex: {e}")
         values = _checked_recipe(body)
         updated = await asyncio.get_event_loop().run_in_executor(
-            None, lambda: station.save_bulk(values, pattern=pattern,
-                                            job_ids=job_ids))
+            None, lambda: station.locked(station.save_bulk, values,
+                                         pattern=pattern, job_ids=job_ids))
         if not updated:
             raise web.HTTPNotFound(text="no job_id matched")
         return web.json_response({"ok": True, "updated": updated})
@@ -397,7 +404,7 @@ def make_app(station):
         record of the trim/recipe state that later edits can't touch. Reload
         one by launching the station (or the engine) with --csv <snapshot>."""
         dest = await asyncio.get_event_loop().run_in_executor(
-            None, station.snapshot)
+            None, station.locked, station.snapshot)
         return web.json_response({"ok": True, "path": dest})
 
     @routes.post("/api/preflight")
@@ -424,7 +431,7 @@ def make_app(station):
         if not job_ids:
             raise web.HTTPBadRequest(text="job_ids is required")
         created = await asyncio.get_event_loop().run_in_executor(
-            None, station.duplicate_rows, job_ids)
+            None, station.locked, station.duplicate_rows, job_ids)
         if not created:
             raise web.HTTPNotFound(text="no matching job_ids")
         return web.json_response({"ok": True, "created": created})
@@ -438,7 +445,7 @@ def make_app(station):
             raise web.HTTPBadRequest(text="plate_file is required")
         try:
             job_id = await asyncio.get_event_loop().run_in_executor(
-                None, station.add_row, path)
+                None, station.locked, station.add_row, path)
         except ValueError as e:
             raise web.HTTPBadRequest(text=str(e))
         return web.json_response({"ok": True, "job_id": job_id})
@@ -450,11 +457,12 @@ def make_app(station):
         job_ids = body.get("job_ids") or []
         if not job_ids:
             raise web.HTTPBadRequest(text="job_ids is required")
-        # auto-snapshot first: row removal is the one destructive CSV op
-        snap = await asyncio.get_event_loop().run_in_executor(
-            None, station.snapshot)
-        removed = await asyncio.get_event_loop().run_in_executor(
-            None, station.remove_rows, job_ids)
+        # auto-snapshot first: row removal is the one destructive CSV op.
+        # single locked unit so nothing interleaves between snapshot + remove
+        def snap_and_remove():
+            return station.snapshot(), station.remove_rows(job_ids)
+        snap, removed = await asyncio.get_event_loop().run_in_executor(
+            None, station.locked, snap_and_remove)
         return web.json_response({"ok": True, "removed": removed,
                                   "snapshot": snap})
 
@@ -722,9 +730,11 @@ function renderRows() {
   const marked = rows.filter(r => r.trim_in_s !== "" || r.trim_out_s !== "").length;
   const proxied = rows.filter(r => r.proxy_file).length;
   const shown = tb.children.length;
+  const gcount = Object.keys(groups).length;
   $("stats").innerHTML =
     "<b>" + proxied + "</b>/" + rows.length + " proxied · " +
     marked + " marked" +
+    (gcount ? " · " + gcount + " groups" : "") +
     (shown !== rows.length ? " · showing " + shown : "") +
     (running ? " · <b>processing…</b>" : "") +
     (toolVersion ? " · v" + toolVersion : "");

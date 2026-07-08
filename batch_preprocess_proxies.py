@@ -578,23 +578,30 @@ def _run_ffmpeg(cmd, expected_dur=None, progress=None, timeout_s=1800):
     drain = threading.Thread(target=lambda: stderr_buf.append(proc.stderr.read()),
                              daemon=True)
     drain.start()
-    deadline = time.monotonic() + timeout_s
+    # Watchdog: a wedged ffmpeg that emits NOTHING would block readline past
+    # any in-loop deadline check — the timer kills it regardless (the old
+    # subprocess.run(timeout=) guarantee, preserved).
+    timed_out = []
+    killer = threading.Timer(timeout_s,
+                             lambda: (timed_out.append(True), proc.kill()))
+    killer.start()
     try:
         for line in proc.stdout:
-            if time.monotonic() > deadline:
-                proc.kill()
-                return False, "ffmpeg timed out"
             if progress and expected_dur and line.startswith("out_time_us="):
                 try:
                     frac = int(line.split("=", 1)[1]) / 1e6 / expected_dur
                     progress(max(0.0, min(1.0, frac)))
                 except ValueError:
                     pass
-        rc = proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+        rc = proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         proc.kill()
         return False, "ffmpeg timed out"
+    finally:
+        killer.cancel()
     drain.join(timeout=5)
+    if timed_out:
+        return False, "ffmpeg timed out"
     if rc != 0:
         err = (stderr_buf[0] if stderr_buf else "").strip()[-400:]
         return False, err or f"ffmpeg exit {rc}"
