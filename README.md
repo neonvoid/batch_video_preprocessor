@@ -9,15 +9,14 @@ human marking step. ffmpeg does the pixels; the CSV is the single source of
 truth. No API calls, no asset registration, zero spend risk — this lane ends
 where the submission pipeline begins.
 
-Extracted 2026-07-07 from the internal `zerogen_comfy_custom` repo (through
-commit `dc91b44`); the design doc (`PROXY_PREPROCESS_TOOL_CONTEXT.md`) and the
-batch-CSV contract (`BATCH_CSV_TEMPLATE.md` §3a) live there.
-`smart_resize_ops.py` is vendored verbatim from `NV_Comfy_Utils` (pure-math
-sizing planner; same Seedance/WAN doc-derived constants).
+New to the tool? **Operators start with [OPERATOR_GUIDE.md](OPERATOR_GUIDE.md)**
+— this README is the full reference. `smart_resize_ops.py` is a vendored
+pure-math sizing planner; its constants derive from the published Seedance 2.0
+and WAN model input specifications.
 
 **Requirements:** Python 3.9+, `ffmpeg`/`ffprobe` on PATH (`ffmpeg -version`
-to check), `pip install aiohttp` for the trim station. All commands below run
-from the repo root.
+to check; 6.x known-good), `pip install aiohttp` for the trim station. All
+commands below run from the repo root.
 
 ---
 
@@ -34,7 +33,7 @@ from the repo root.
 ### 1. Init a CSV from a takes folder
 
 ```powershell
-python batch_csv_init.py --csv "Z:\...\0706\batch.csv" --folder "Z:\...\shot1\Organized\1.1a" --pattern "^(.*good.*)_\d{2}-\d{2}-\d{2}\.mp4$"
+python batch_csv_init.py --csv "X:\shoots\day01\batch.csv" --folder "X:\shoots\day01\takes\1.1a" --pattern "^(.*good.*)_\d{2}-\d{2}-\d{2}\.mp4$"
 ```
 
 - `--pattern` — case-insensitive regex on the **filename**; only matches become
@@ -55,7 +54,7 @@ python batch_csv_init.py --csv "Z:\...\0706\batch.csv" --folder "Z:\...\shot1\Or
 ### 2. Trim station (mark trims in the browser)
 
 ```powershell
-python proxy_trim_station.py --csv "Z:\...\0706\batch.csv" --group-pattern "^(.+?_T\d+)"
+python proxy_trim_station.py --csv "X:\shoots\day01\batch.csv" --group-pattern "^(.+?_T\d+)"
 ```
 
 Open **http://127.0.0.1:8177/** (`--port` to change). Localhost only; serves
@@ -105,7 +104,7 @@ rows → Process ALL → the JSON report is the run record.
 ### 3. Headless engine (no UI)
 
 ```powershell
-python batch_preprocess_proxies.py --csv "Z:\...\0706\batch.csv" --proxy-dir "Z:\...\0706\proxies" [--rows id1,id2] [--dry-run] [--crf 19]
+python batch_preprocess_proxies.py --csv "X:\shoots\day01\batch.csv" --proxy-dir "X:\shoots\day01\proxies" [--rows id1,id2] [--dry-run] [--crf 19]
 ```
 
 Exit code 0 = every processed row `ok`. Reports land next to the CSV:
@@ -117,8 +116,8 @@ and skip; failed rows retry.
 accumulate by design:
 
 ```powershell
-python batch_preprocess_proxies.py --csv "Z:\...\batch.csv" --orphans              # list, with sizes
-python batch_preprocess_proxies.py --csv "Z:\...\batch.csv" --orphans --quarantine # move to _orphans\
+python batch_preprocess_proxies.py --csv "X:\shoots\day01\batch.csv" --orphans              # list, with sizes
+python batch_preprocess_proxies.py --csv "X:\shoots\day01\batch.csv" --orphans --quarantine # move to _orphans\
 ```
 
 The CSV is the authority; only files prefixed by a known job_id are ever

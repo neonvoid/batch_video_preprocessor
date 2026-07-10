@@ -136,6 +136,8 @@ with open(os.path.splitext(csv1)[0] + "_preprocess_report.json",
 check("json report shape", jrep["version"] == eng.__version__
       and jrep["totals"].get("ok") == 1
       and jrep["rows"][0]["job_id"] == "1.1k-1_T2", str(jrep)[:200])
+check("json report ffmpeg id", jrep.get("ffmpeg", "").startswith("ffmpeg version"),
+      str(jrep.get("ffmpeg")))
 
 # 3. idempotent re-run: validates existing proxy, no re-encode
 mtime = os.path.getmtime(rep[0]["proxy_file"])

@@ -1,8 +1,8 @@
 """Proxy Trim Station — local web UI for marking trim in/out points on shoot takes.
 
-Compiled: 2026-07-07 · Last updated: 2026-07-07
-Spec: ../PROXY_PREPROCESS_TOOL_CONTEXT.md (§5b). Sits on top of the headless
-engine (batch_preprocess_proxies.py) — imports it, never shells out.
+Compiled: 2026-07-07 · Last updated: 2026-07-10
+Sits on top of the headless engine (batch_preprocess_proxies.py) — imports it,
+never shells out. Operator docs: OPERATOR_GUIDE.md; full reference: README.
 
 Usage:
     python proxy_trim_station.py --csv path\\to\\batch.csv

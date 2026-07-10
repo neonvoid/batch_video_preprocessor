@@ -1,11 +1,10 @@
 """Batch proxy preprocessing engine — CSV-driven trim/transcode for Seedance refs.
 
-Compiled: 2026-07-07 · Last updated: 2026-07-07
-Spec: ../PROXY_PREPROCESS_TOOL_CONTEXT.md (§5a) + ../BATCH_CSV_TEMPLATE.md (§3a).
+Compiled: 2026-07-07 · Last updated: 2026-07-10
 
 Preprocessing ONLY: no asset registration, no API calls, zero spend risk.
 Consumes the batch CSV, emits trimmed/re-encoded proxies + the SAME CSV back with
-one added `proxy_file` column + a per-row report.
+one added `proxy_file` column + a per-row report. Design contract: see README.
 
 Usage:
     python batch_preprocess_proxies.py --csv path\\to\\batch.csv
@@ -59,7 +58,7 @@ import sys
 import threading
 import time
 
-__version__ = "0.3.0"   # stamped into reports/UI — drift visibility across copies
+__version__ = "0.3.1"   # stamped into reports/UI — drift visibility across copies
 
 FFMPEG = os.environ.get("ZEROGEN_FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("ZEROGEN_FFPROBE", "ffprobe")
@@ -747,6 +746,24 @@ def process_csv(csv_path, proxy_dir=None, only_ids=None, dry_run=False,
     return report
 
 
+_FFMPEG_VER = None
+
+
+def _ffmpeg_version():
+    """First line of `ffmpeg -version`, cached — stamped into reports so
+    'my proxies look different' bug reports carry the encoder identity."""
+    global _FFMPEG_VER
+    if _FFMPEG_VER is None:
+        try:
+            out = subprocess.run([FFMPEG, "-version"], capture_output=True,
+                                 text=True, timeout=15)
+            _FFMPEG_VER = ((out.stdout or "").splitlines() or ["unknown"])[0].strip() \
+                if out.returncode == 0 else "unknown"
+        except Exception:
+            _FFMPEG_VER = "unknown"
+    return _FFMPEG_VER
+
+
 def _write_report(csv_path, report):
     """Human .txt + machine .json, side by side next to the CSV."""
     stem = os.path.splitext(csv_path)[0]
@@ -766,6 +783,7 @@ def _write_report(csv_path, report):
 
     with open(stem + "_preprocess_report.json", "w", encoding="utf-8") as f:
         json.dump({"tool": "batch_video_preprocessor", "version": __version__,
+                   "ffmpeg": _ffmpeg_version(),
                    "csv": os.path.abspath(csv_path),
                    "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
                    "totals": counts, "rows": report}, f, indent=2)
