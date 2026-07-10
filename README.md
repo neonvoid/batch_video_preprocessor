@@ -1,4 +1,4 @@
-# Batch Video Preprocessor — 2026-07-08
+# Batch Video Preprocessor — 2026-07-10
 
 **Compiled:** 2026-07-07 · **Last updated:** 2026-07-08 · **Version:** 0.3.0
 
@@ -20,13 +20,37 @@ commands below run from the repo root.
 
 ---
 
-## The three tools
+## The four tools
 
 | Tool | Job |
 |---|---|
+| `shot_match.py` | Recorder dump + take-log CSV → match proposal → copy-only organize |
 | `batch_csv_init.py` | Folder(s) of takes → starter batch CSV (regex-filterable) |
 | `proxy_trim_station.py` | Local web UI: scrub takes, mark trim in/out, process |
 | `batch_preprocess_proxies.py` | Headless engine: CSV → trimmed/re-encoded proxies |
+
+### 0. Match + organize raw recorder output (`shot_match.py`, v0.1.0 — 2026-07-10)
+
+The lane BEFORE csv-init: a flat folder of timestamp-named recorder files plus the
+production take-log export become organized per-shot folders, with zero guessing.
+
+```powershell
+python shot_match.py propose --source "X:\shoots\day01\RECORDS" --log take_log.csv --out "X:\shoots\day01\Organized" --frames --json-summary
+# review match_proposal.csv (rows flagged AMBIGUOUS/UNMATCHED carry a reason +
+# evidence + mid-frame grabs); fill the resolution column, then:
+python shot_match.py apply --proposal "X:\shoots\day01\Organized\match_proposal.csv"
+```
+
+- Matching = order-preserving sequence alignment (log rows sorted by shooting
+  order vs file events sorted by timestamp), cost = duration delta. It NEVER
+  guesses: anything not clean is flagged for human/agent adjudication.
+- Events are base-anchored (channel files attach to the nearest base file);
+  two takes seconds apart never merge.
+- `propose` is read-only and always writes the audit CSV; `apply` is copy-only,
+  all-or-nothing (pre-checks, tmp+rename, rollback on failure, MD5 spot/all),
+  and emits `rename_manifest.csv` + per-folder `_summary.csv` + `shot_summary.csv`
+  + a README stub. `inspect-log` / `validate-proposal` help the review loop.
+- Exit codes: 0 clean · 1 fatal · 2 proposal needs review · 3 apply refused.
 
 ## Startup commands
 
